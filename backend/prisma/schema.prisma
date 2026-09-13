@@ -1,0 +1,620 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// ENUM TYPES
+// ============================================
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+enum JournalStatus {
+  DRAFT
+  POSTED
+  REVERSED
+}
+
+enum JournalSource {
+  MANUAL
+  INVOICE
+  BILL
+  PAYMENT
+  CREDIT_NOTE
+  DEBIT_NOTE
+  EXPENSE
+  DEPRECIATION
+  CLOSING
+  REVERSAL
+}
+
+enum InvoiceStatus {
+  DRAFT
+  APPROVED
+  PARTIALLY_PAID
+  PAID
+  OVERDUE
+  CANCELLED
+}
+
+enum ProductType {
+  GOODS
+  SERVICE
+}
+
+enum PeriodStatus {
+  OPEN
+  SOFT_CLOSED
+  HARD_CLOSED
+}
+
+enum PaymentDirection {
+  INCOMING
+  OUTGOING
+}
+
+// ============================================
+// MODEL GLOBAL (Tidak Ada company_id)
+// ============================================
+
+model Company {
+  id          String   @id @default(uuid())
+  name        String
+  npwp        String?
+  address     String?
+  phone       String?
+  email       String?
+  logoUrl     String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  // Relasi
+  users       User[]
+  accounts    Account[]
+  journals    JournalEntry[]
+  customers   Customer[]
+  vendors     Vendor[]
+  products    Product[]
+  taxRates    TaxRate[]
+  invoices    Invoice[]
+  bills       Bill[]
+  payments    Payment[]
+  expenses    Expense[]
+  bankAccounts BankAccount[]
+  fixedAssets FixedAsset[]
+  periods     AccountingPeriod[]
+  sequences   DocumentSequence[]
+  
+  @@map("companies")
+}
+
+model User {
+  id          String   @id @default(uuid())
+  companyId   String
+  email       String
+  passwordHash String
+  fullName    String
+  role        String   @default("USER") // ADMIN, ACCOUNTANT, VIEWER
+  isActive    Boolean  @default(true)
+  lastLoginAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  company     Company  @relation(fields: [companyId], references: [id])
+  auditLogs   AuditLog[]
+  
+  @@unique([companyId, email])
+  @@map("users")
+}
+
+// ============================================
+// AUDIT LOG (Immutable - Tidak ada updatedAt)
+// ============================================
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  companyId   String
+  userId      String?
+  action      String   // CREATE, UPDATE, DELETE, POST, REVERSE
+  entity      String   // Nama tabel/model
+  entityId    String
+  oldData     Json?
+  newData     Json?
+  ipAddress   String?
+  userAgent   String?
+  createdAt   DateTime @default(now())
+  
+  company     Company  @relation(fields: [companyId], references: [id])
+  user        User?    @relation(fields: [userId], references: [id])
+  
+  @@index([companyId, entity, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ============================================
+// CHART OF ACCOUNTS
+// ============================================
+
+model Account {
+  id          String      @id @default(uuid())
+  companyId   String
+  code        String
+  name        String
+  type        AccountType
+  parentId    String?
+  description String?
+  currency    String      @default("IDR")
+  isActive    Boolean     @default(true)
+  isSystem    Boolean     @default(false) // Akun sistem tidak bisa dihapus
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  
+  company     Company     @relation(fields: [companyId], references: [id])
+  parent      Account?    @relation("AccountHierarchy", fields: [parentId], references: [id])
+  children    Account[]   @relation("AccountHierarchy")
+  journalLines JournalLine[]
+  
+  @@unique([companyId, code])
+  @@index([companyId, type])
+  @@index([companyId, parentId])
+  @@map("accounts")
+}
+
+// ============================================
+// ACCOUNTING PERIOD
+// ============================================
+
+model AccountingPeriod {
+  id          String       @id @default(uuid())
+  companyId   String
+  year        Int
+  month       Int
+  status      PeriodStatus @default(OPEN)
+  closedAt    DateTime?
+  closedBy    String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  
+  company     Company      @relation(fields: [companyId], references: [id])
+  
+  @@unique([companyId, year, month])
+  @@index([companyId, year, month])
+  @@map("accounting_periods")
+}
+
+// ============================================
+// JOURNAL ENTRY & LINES
+// ============================================
+
+model JournalEntry {
+  id            String        @id @default(uuid())
+  companyId     String
+  date          DateTime      @db.Date
+  number        String
+  description   String
+  status        JournalStatus @default(DRAFT)
+  source        JournalSource
+  sourceId      String?       // ID dari dokumen sumber (invoice, bill, dll)
+  reversalOfId  String?       // Reference ke jurnal yang di-reverse
+  postedAt      DateTime?
+  postedBy      String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  
+  company       Company       @relation(fields: [companyId], references: [id])
+  reversalOf    JournalEntry? @relation("JournalReversal", fields: [reversalOfId], references: [id])
+  reversedBy    JournalEntry? @relation("JournalReversal")
+  lines         JournalLine[]
+  
+  @@unique([companyId, number])
+  @@index([companyId, date])
+  @@index([companyId, status])
+  @@index([companyId, source, sourceId])
+  @@map("journal_entries")
+}
+
+model JournalLine {
+  id            String      @id @default(uuid())
+  entryId       String
+  accountId     String
+  description   String
+  debit         Decimal     @db.Decimal(19, 4) @default(0)
+  credit        Decimal     @db.Decimal(19, 4) @default(0)
+  createdAt     DateTime    @default(now())
+  
+  entry         JournalEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  account       Account      @relation(fields: [accountId], references: [id])
+  
+  @@index([entryId])
+  @@index([accountId])
+  @@map("journal_lines")
+}
+
+// ============================================
+// ENTITAS BISNIS
+// ============================================
+
+model Customer {
+  id          String    @id @default(uuid())
+  companyId   String
+  code        String
+  name        String
+  email       String?
+  phone       String?
+  address     String?
+  npwp        String?
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  
+  company     Company   @relation(fields: [companyId], references: [id])
+  invoices    Invoice[]
+  
+  @@unique([companyId, code])
+  @@index([companyId])
+  @@map("customers")
+}
+
+model Vendor {
+  id          String    @id @default(uuid())
+  companyId   String
+  code        String
+  name        String
+  email       String?
+  phone       String?
+  address     String?
+  npwp        String?
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  
+  company     Company   @relation(fields: [companyId], references: [id])
+  bills       Bill[]
+  
+  @@unique([companyId, code])
+  @@index([companyId])
+  @@map("vendors")
+}
+
+model Product {
+  id          String      @id @default(uuid())
+  companyId   String
+  sku         String
+  name        String
+  type        ProductType
+  description String?
+  unitPrice   Decimal     @db.Decimal(19, 4) @default(0)
+  costPrice   Decimal     @db.Decimal(19, 4) @default(0)
+  unit        String      @default("PCS")
+  isActive    Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  
+  company     Company     @relation(fields: [companyId], references: [id])
+  invoiceLines InvoiceLine[]
+  billLines   BillLine[]
+  
+  @@unique([companyId, sku])
+  @@index([companyId])
+  @@map("products")
+}
+
+// ============================================
+// PAJAK
+// ============================================
+
+model TaxRate {
+  id          String   @id @default(uuid())
+  companyId   String
+  code        String   // PPN11, PPN12, PPH21
+  name        String
+  rate        Decimal  @db.Decimal(5, 2) // Persentase (11.00 untuk 11%)
+  type        String   // PPN, PPH
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  company     Company  @relation(fields: [companyId], references: [id])
+  invoiceLines InvoiceLine[]
+  billLines   BillLine[]
+  
+  @@unique([companyId, code])
+  @@index([companyId])
+  @@map("tax_rates")
+}
+
+// ============================================
+// INVOICE & INVOICE LINES
+// ============================================
+
+model Invoice {
+  id            String        @id @default(uuid())
+  companyId     String
+  number        String
+  customerId    String
+  date          DateTime      @db.Date
+  dueDate       DateTime      @db.Date
+  status        InvoiceStatus @default(DRAFT)
+  subtotal      Decimal       @db.Decimal(19, 4) @default(0)
+  discountTotal Decimal       @db.Decimal(19, 4) @default(0)
+  taxTotal      Decimal       @db.Decimal(19, 4) @default(0)
+  grandTotal    Decimal       @db.Decimal(19, 4) @default(0)
+  paidAmount    Decimal       @db.Decimal(19, 4) @default(0)
+  notes         String?
+  journalEntryId String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  
+  company       Company       @relation(fields: [companyId], references: [id])
+  customer      Customer      @relation(fields: [customerId], references: [id])
+  lines         InvoiceLine[]
+  allocations   PaymentAllocation[]
+  journalEntry  JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  
+  @@unique([companyId, number])
+  @@index([companyId, customerId])
+  @@index([companyId, status])
+  @@index([companyId, date])
+  @@map("invoices")
+}
+
+model InvoiceLine {
+  id            String   @id @default(uuid())
+  invoiceId     String
+  productId     String?
+  description   String
+  quantity      Decimal  @db.Decimal(19, 4) @default(1)
+  unitPrice     Decimal  @db.Decimal(19, 4)
+  discount      Decimal  @db.Decimal(19, 4) @default(0)
+  lineTotal     Decimal  @db.Decimal(19, 4)
+  taxRateId     String?
+  taxAmount     Decimal  @db.Decimal(19, 4) @default(0)
+  isInclusive   Boolean  @default(false)
+  
+  invoice       Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  product       Product? @relation(fields: [productId], references: [id])
+  taxRate       TaxRate? @relation(fields: [taxRateId], references: [id])
+  
+  @@index([invoiceId])
+  @@map("invoice_lines")
+}
+
+// ============================================
+// BILL & BILL LINES
+// ============================================
+
+model Bill {
+  id            String        @id @default(uuid())
+  companyId     String
+  number        String
+  vendorId      String
+  date          DateTime      @db.Date
+  dueDate       DateTime      @db.Date
+  status        InvoiceStatus @default(DRAFT)
+  subtotal      Decimal       @db.Decimal(19, 4) @default(0)
+  discountTotal Decimal       @db.Decimal(19, 4) @default(0)
+  taxTotal      Decimal       @db.Decimal(19, 4) @default(0)
+  grandTotal    Decimal       @db.Decimal(19, 4) @default(0)
+  paidAmount    Decimal       @db.Decimal(19, 4) @default(0)
+  notes         String?
+  journalEntryId String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  
+  company       Company       @relation(fields: [companyId], references: [id])
+  vendor        Vendor        @relation(fields: [vendorId], references: [id])
+  lines         BillLine[]
+  allocations   PaymentAllocation[]
+  journalEntry  JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  
+  @@unique([companyId, number])
+  @@index([companyId, vendorId])
+  @@index([companyId, status])
+  @@index([companyId, date])
+  @@map("bills")
+}
+
+model BillLine {
+  id            String   @id @default(uuid())
+  billId        String
+  productId     String?
+  description   String
+  quantity      Decimal  @db.Decimal(19, 4) @default(1)
+  unitPrice     Decimal  @db.Decimal(19, 4)
+  discount      Decimal  @db.Decimal(19, 4) @default(0)
+  lineTotal     Decimal  @db.Decimal(19, 4)
+  taxRateId     String?
+  taxAmount     Decimal  @db.Decimal(19, 4) @default(0)
+  isInclusive   Boolean  @default(false)
+  
+  bill          Bill     @relation(fields: [billId], references: [id], onDelete: Cascade)
+  product       Product? @relation(fields: [productId], references: [id])
+  taxRate       TaxRate? @relation(fields: [taxRateId], references: [id])
+  
+  @@index([billId])
+  @@map("bill_lines")
+}
+
+// ============================================
+// PAYMENT & ALLOCATION
+// ============================================
+
+model Payment {
+  id            String          @id @default(uuid())
+  companyId     String
+  number        String
+  direction     PaymentDirection
+  date          DateTime        @db.Date
+  amount        Decimal         @db.Decimal(19, 4)
+  method        String          @default("BANK_TRANSFER") // BANK_TRANSFER, CASH, CHECK
+  reference     String?
+  notes         String?
+  bankAccountId String?
+  journalEntryId String?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  
+  company       Company         @relation(fields: [companyId], references: [id])
+  bankAccount   BankAccount?    @relation(fields: [bankAccountId], references: [id])
+  allocations   PaymentAllocation[]
+  journalEntry  JournalEntry?   @relation(fields: [journalEntryId], references: [id])
+  
+  @@unique([companyId, number])
+  @@index([companyId, date])
+  @@map("payments")
+}
+
+model PaymentAllocation {
+  id          String   @id @default(uuid())
+  paymentId   String
+  invoiceId   String?
+  billId      String?
+  amount      Decimal  @db.Decimal(19, 4)
+  createdAt   DateTime @default(now())
+  
+  payment     Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  invoice     Invoice? @relation(fields: [invoiceId], references: [id])
+  bill        Bill?    @relation(fields: [billId], references: [id])
+  
+  @@index([paymentId])
+  @@index([invoiceId])
+  @@index([billId])
+  @@map("payment_allocations")
+}
+
+// ============================================
+// EXPENSE
+// ============================================
+
+model Expense {
+  id            String   @id @default(uuid())
+  companyId     String
+  number        String
+  date          DateTime @db.Date
+  categoryId    String?
+  amount        Decimal  @db.Decimal(19, 4)
+  description   String
+  vendorName    String?
+  receiptUrl    String?
+  journalEntryId String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  company       Company  @relation(fields: [companyId], references: [id])
+  journalEntry  JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  
+  @@unique([companyId, number])
+  @@index([companyId, date])
+  @@map("expenses")
+}
+
+// ============================================
+// BANKING
+// ============================================
+
+model BankAccount {
+  id          String   @id @default(uuid())
+  companyId   String
+  accountName String
+  accountNumber String
+  bankName    String
+  currency    String   @default("IDR")
+  balance     Decimal  @db.Decimal(19, 4) @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  company     Company  @relation(fields: [companyId], references: [id])
+  payments    Payment[]
+  
+  @@unique([companyId, accountNumber])
+  @@index([companyId])
+  @@map("bank_accounts")
+}
+
+// ============================================
+// FIXED ASSET
+// ============================================
+
+model FixedAsset {
+  id              String   @id @default(uuid())
+  companyId       String
+  code            String
+  name            String
+  category        String
+  acquisitionDate DateTime @db.Date
+  cost            Decimal  @db.Decimal(19, 4)
+  salvageValue    Decimal  @db.Decimal(19, 4) @default(0)
+  usefulLifeMonths Int
+  depreciationMethod String @default("STRAIGHT_LINE")
+  accumulatedDepreciation Decimal @db.Decimal(19, 4) @default(0)
+  netBookValue    Decimal  @db.Decimal(19, 4)
+  status          String   @default("ACTIVE") // ACTIVE, FULLY_DEPRECIATED, DISPOSED
+  disposedAt      DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  company         Company  @relation(fields: [companyId], references: [id])
+  
+  @@unique([companyId, code])
+  @@index([companyId])
+  @@map("fixed_assets")
+}
+
+// ============================================
+// RECURRING TRANSACTION
+// ============================================
+
+model RecurringTransaction {
+  id            String   @id @default(uuid())
+  companyId     String
+  name          String
+  frequency     String   // DAILY, WEEKLY, MONTHLY, YEARLY
+  startDate     DateTime @db.Date
+  endDate       DateTime?
+  isActive      Boolean  @default(true)
+  template      Json     // Template jurnal yang akan di-generate
+  lastRunAt     DateTime?
+  nextRunAt     DateTime
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  company       Company  @relation(fields: [companyId], references: [id])
+  
+  @@index([companyId, isActive])
+  @@index([companyId, nextRunAt])
+  @@map("recurring_transactions")
+}
+
+// ============================================
+// DOCUMENT SEQUENCE (Untuk nomor urut)
+// ============================================
+
+model DocumentSequence {
+  id        String   @id @default(uuid())
+  companyId String
+  docType   String   // INV, BILL, PAY, EXP, JRN
+  prefix    String
+  year      Int
+  sequence  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  company   Company  @relation(fields: [companyId], references: [id])
+  
+  @@unique([companyId, docType, year])
+  @@index([companyId, docType, year])
+  @@map("document_sequences")
+}
